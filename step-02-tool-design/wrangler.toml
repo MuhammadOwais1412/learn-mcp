@@ -1,0 +1,16 @@
+name = "learn-mcp-step-02"
+main = "src/index.ts"
+compatibility_date = "2026-12-09"
+
+# Node.js compatibility flag needed for local dev with Wrangler 3.x
+# because the local runtime falls back to 2025-07-18, which is before
+# the 2026-08-04 date where Node.js compat became default.
+# This flag will be redundant (but harmless) when deployed to production
+# or when using Wrangler 4.x, which supports newer compatibility dates.
+compatibility_flags = ["nodejs_compat"]
+
+# KV namespace for storing notes
+[[kv_namespaces]]
+binding = "NOTES"
+id = "f4e55e33f3d24280ac39fdc9e2a72385"
+preview_id = "a373cfef21624031bac4aaab25b37b59"
