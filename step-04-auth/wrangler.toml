@@ -1,0 +1,22 @@
+name = "learn-mcp-step-04"
+main = "src/index.ts"
+compatibility_date = "2026-12-12"
+
+# Node.js compatibility flag needed for local dev with Wrangler 3.x
+# because the local runtime falls back to 2025-07-18, which is before
+# the 2026-08-04 date where Node.js compat became default.
+# This flag will be redundant (but harmless) when deployed to production
+# or when using Wrangler 4.x, which supports newer compatibility dates.
+compatibility_flags = ["nodejs_compat"]
+
+# KV namespace for storing notes
+[[kv_namespaces]]
+binding = "NOTES"
+id = "329a976893294be9ae0f2213cc2c5688"
+preview_id = "8440db55520447509116f3b5dcea2580"
+
+# D1 database for Better Auth
+[[d1_databases]]
+binding = "AUTH_DB"
+database_name = "learn-mcp-step-04-auth"
+database_id = "a28c2cf7-882f-4398-87c8-889045762126"

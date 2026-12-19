@@ -1,0 +1,15 @@
+# Environment variables for local development
+# Copy this file to .dev.vars and fill in your actual values
+# NEVER commit .dev.vars to git - it contains secrets!
+
+# Better Auth configuration
+BETTER_AUTH_URL=https://learn-mcp-step-04.<your-subdomain>.workers.dev
+BETTER_AUTH_SECRET=<generate-a-long-random-string-at-least-32-characters>
+
+# GitHub OAuth credentials
+# Get these from https://github.com/settings/developers
+# Create a new OAuth App with:
+# - Homepage URL: https://learn-mcp-step-04.<your-subdomain>.workers.dev
+# - Authorization callback URL: https://learn-mcp-step-04.<your-subdomain>.workers.dev/oauth/callback
+GITHUB_CLIENT_ID=<your-github-oauth-client-id>
+GITHUB_CLIENT_SECRET=<your-github-oauth-client-secret>
