@@ -6,7 +6,6 @@ export default defineConfig({
     name: "learn-mcp-step-04",
     entrypoint,
     compatibilityDate: "2026-12-12",
-    compatibilityFlags: ["nodejs_compat"],
     env: {
       NOTES: bindings.kv({
         id: "329a976893294be9ae0f2213cc2c5688",
