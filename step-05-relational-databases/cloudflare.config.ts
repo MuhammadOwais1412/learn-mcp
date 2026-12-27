@@ -7,9 +7,8 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: "2026-12-22",
     env: {
-      NOTES: bindings.kv({
-        id: "17f57f7517c54907a91acf416e016c15",
-      }),
+      // Sign-in data stays in D1. Sales data lives in Neon Postgres, reached
+      // through the DATABASE_URL secret (see src/env.d.ts).
       AUTH_DB: bindings.d1({
         id: "1bd4b710-232b-48e2-a685-48c61dfb0918",
         name: "learn-mcp-step-05-auth",

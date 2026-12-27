@@ -1,46 +1,68 @@
 import { createMcpHandler } from "agents/mcp/server";
-import { McpServer, ResourceTemplate, type AuthInfo } from "@modelcontextprotocol/server";
+import { McpServer, type AuthInfo } from "@modelcontextprotocol/server";
 import { requireMcpAuth } from "@better-auth/mcp";
 import { z } from "zod";
 import { getAuth, mcpResource } from "./auth";
 import { handleConsentPage, handleSignInPage } from "./pages";
 import { resolveTenant, type Tenant } from "./tenant";
+import {
+  answerBusinessQuestion,
+  answerBusinessQuestionOutputSchema,
+  compareDesigns,
+  compareDesignsOutputSchema,
+  describeSchema,
+  describeSchemaOutputSchema,
+  questionColumns,
+  questionNameSchema,
+  type SchemaDescription,
+  type SalesRow,
+} from "./sales";
 
-/**
- * Note structure stored in KV.
- * Each note is scoped to org and user: org:<orgId>:user:<userId>:note:<id>
- */
-interface Note {
-  id: string;
-  title: string;
-  content: string;
-  createdAt: string;
-  updatedAt: string;
-  userId: string;
-  orgId: string;
+function formatValue(value: string | number): string {
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? String(value) : value.toFixed(2);
+  }
+  return value;
 }
 
-/**
- * Generate a unique ID for a note.
- */
-function generateNoteId(): string {
-  const timestamp = Date.now().toString(36);
-  const random = Math.random().toString(36).substring(2, 9);
-  return `${timestamp}-${random}`;
+function formatRows(rows: SalesRow[]): string {
+  if (rows.length === 0) return "(no rows)";
+  return rows
+    .map((row) =>
+      "• " +
+      Object.entries(row)
+        .map(([column, value]) => `${column}: ${formatValue(value)}`)
+        .join(", ")
+    )
+    .join("\n");
 }
 
-/**
- * Build KV key for a user's note.
- */
-function getNoteKey(orgId: string, userId: string, noteId: string): string {
-  return `org:${orgId}:user:${userId}:note:${noteId}`;
+function formatSchemaText(schema: SchemaDescription): string {
+  return schema.tables
+    .map((table) => {
+      const columns = table.columns
+        .map((column) => `${column.name} ${column.dataType}${column.nullable ? "" : " NOT NULL"}`)
+        .join(", ");
+      const keys = [`primary key (${table.primaryKey.join(", ")})`];
+      for (const fk of table.foreignKeys) {
+        keys.push(
+          `foreign key (${fk.columns.join(", ")}) references ${fk.referencesTable} (${fk.referencesColumns.join(", ")})`
+        );
+      }
+      return `${table.name}:\n  columns: ${columns}\n  keys: ${keys.join("; ")}`;
+    })
+    .join("\n\n");
 }
 
-/**
- * Get KV prefix for all of a user's notes.
- */
-function getUserNotesPrefix(orgId: string, userId: string): string {
-  return `org:${orgId}:user:${userId}:note:`;
+function toolError(message: string) {
+  return {
+    content: [{ type: "text" as const, text: message }],
+    isError: true,
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -52,235 +74,151 @@ function createAuthenticatedMcpServer(env: Env, tenant: Tenant): McpServer {
     version: "0.1.0",
   });
 
-  const { userId, orgId, role } = tenant;
+  const { orgId, role } = tenant;
 
   // ===== TOOLS =====
 
-  // List notes - scoped to authenticated user
+  // Explain the normalized sales schema for any signed-in company.
   server.registerTool(
-    "list_notes",
+    "describe_schema",
     {
       description:
-        "List all your notes with their IDs, titles, and timestamps. Use this when you want to see all your notes, browse notes, or find a note to read or delete.",
+        "Describe the Stockroom sales database for the signed-in user's company: the tables, their columns and types, primary keys and foreign keys. Use this when the user asks how the sales data is organized, what a table contains, or how orders, customers, products and categories relate. Returns the schema only, with no business rows.",
       inputSchema: z.object({}),
+      outputSchema: describeSchemaOutputSchema,
       annotations: {
         readOnlyHint: true,
       },
     },
     async () => {
-      const prefix = getUserNotesPrefix(orgId, userId);
-      const list = await env.NOTES.list({ prefix });
-
-      if (list.keys.length === 0) {
+      try {
+        const schema = await describeSchema(env);
         return {
           content: [
             {
               type: "text",
-              text: "No notes found. Create your first note with create_note.",
+              text: `Stockroom sales schema (each company's rows are kept apart by org_id):\n\n${formatSchemaText(schema)}`,
             },
           ],
+          structuredContent: schema,
         };
+      } catch (error) {
+        return toolError(`Could not read the sales schema: ${errorMessage(error)}`);
       }
-
-      const notes: Note[] = [];
-      for (const key of list.keys) {
-        const noteJson = await env.NOTES.get(key.name);
-        if (noteJson) {
-          notes.push(JSON.parse(noteJson) as Note);
-        }
-      }
-
-      notes.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-      const summary = `Found ${notes.length} note${notes.length === 1 ? "" : "s"}:`;
-      const notesList = notes.map((note) => ({
-        id: note.id,
-        title: note.title,
-        createdAt: note.createdAt,
-        updatedAt: note.updatedAt,
-      }));
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${summary}\n\n${notes.map((n) => `• ${n.title} (ID: ${n.id})`).join("\n")}`,
-          },
-          {
-            type: "resource",
-            resource: {
-              uri: "notes://list",
-              mimeType: "application/json",
-              text: JSON.stringify(notesList, null, 2),
-            },
-          },
-        ],
-      };
     }
   );
 
-  // Get note - scoped to authenticated user
+  // Answer one of ten named business questions using fixed SQL.
   server.registerTool(
-    "get_note",
+    "answer_business_question",
     {
       description:
-        "Get the full content of a specific note by its ID. Use this when you want to read, view, or check the details of a particular note.",
+        "Answer a business question about the signed-in user's company's sales. Choose one of ten named questions; each runs a fixed, parameterized query, so the model never writes SQL. Use monthly_revenue, top_products_by_revenue, top_products_by_units, best_customers, sales_by_category, sales_by_city, average_order_value, monthly_order_count, revenue_by_month_and_category or repeat_customers.",
       inputSchema: z.object({
-        noteId: z
-          .string()
-          .min(1)
-          .describe("The unique ID of the note to retrieve. Get this from list_notes."),
+        question: questionNameSchema,
       }),
+      outputSchema: answerBusinessQuestionOutputSchema,
       annotations: {
         readOnlyHint: true,
       },
     },
-    async ({ noteId }) => {
-      const key = getNoteKey(orgId, userId, noteId);
-      const noteJson = await env.NOTES.get(key);
+    async ({ question }) => {
+      try {
+        const result = { question, rows: await answerBusinessQuestion(env, orgId, question) };
+        const text =
+          result.rows.length === 0
+            ? `No sales data is loaded for this company, so "${question}" returned no rows.`
+            : `${question} (${result.rows.length} row${result.rows.length === 1 ? "" : "s"}):\n${formatRows(result.rows)}`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return toolError(`Could not answer "${question}": ${errorMessage(error)}`);
+      }
+    }
+  );
 
-      if (!noteJson) {
+  // Show what the flat spreadsheet and the normalized tables each report.
+  server.registerTool(
+    "compare_designs",
+    {
+      description:
+        "Compare the answer to one of the ten named business questions from the normalized sales tables with the same answer from the original flat spreadsheet (staging.flat_sales) for the signed-in user's company. Also reports the flat table's design problems: customers listed with more than one city and rows that pack several products into one cell. Use this when the user asks why normalization matters, why the old spreadsheet disagreed with itself, or how the designs differ.",
+      inputSchema: z.object({
+        question: questionNameSchema,
+      }),
+      outputSchema: compareDesignsOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async ({ question }) => {
+      try {
+        const result = await compareDesigns(env, orgId, question);
+        const { valueColumns } = questionColumns(question);
+
+        const diffLines =
+          result.differences.length === 0
+            ? "No differences for this question; the flat table needed the repeating groups split on the fly, but its repeated facts did not change this answer for this company."
+            : result.differences
+                .map((diff) => {
+                  const key =
+                    Object.entries(diff.key)
+                      .map(([column, value]) => `${column}=${value}`)
+                      .join(", ") || "overall";
+                  const show = (row: SalesRow | null) =>
+                    row === null
+                      ? "missing"
+                      : valueColumns
+                          .map((column) => `${column}: ${formatValue(row[column])}`)
+                          .join(", ");
+                  return `• ${key}: normalized ${show(diff.normalized)} | flat ${show(diff.flat)}`;
+                })
+                .join("\n");
+
+        const anomalyLines: string[] = [];
+        const { anomalies } = result;
+        if (anomalies.customersWithMultipleCities.length > 0) {
+          anomalyLines.push("Customers with more than one city in staging.flat_sales:");
+          for (const customer of anomalies.customersWithMultipleCities) {
+            anomalyLines.push(
+              `• ${customer.name} (${customer.customerId}): ${customer.cities.join(", ")}`
+            );
+          }
+        }
+        if (anomalies.rowsWithMultipleProducts.length > 0) {
+          anomalyLines.push("Rows packing several products into one cell:");
+          for (const row of anomalies.rowsWithMultipleProducts) {
+            anomalyLines.push(`• ${row.orderId} (${row.orderDate}): ${row.productsCell}`);
+          }
+        }
+        if (anomalyLines.length === 0) {
+          anomalyLines.push("No flat-table anomalies found for this company.");
+        }
+        anomalyLines.push(
+          `Row counts: staging.flat_sales has ${anomalies.rowCounts.flatRows} rows for this company; the normalized tables have ${anomalies.rowCounts.orderItems} order items, ${anomalies.rowCounts.customers} customers, ${anomalies.rowCounts.products} products and ${anomalies.rowCounts.categories} categories.`
+        );
+
         return {
           content: [
             {
               type: "text",
-              text: `Error: Note with ID '${noteId}' not found. Use list_notes to see available notes.`,
+              text:
+                `compare_designs: ${question}\n\n` +
+                `Differences between the designs:\n${diffLines}\n\n` +
+                `Flat-table anomalies:\n${anomalyLines.join("\n")}`,
             },
           ],
-          isError: true,
+          structuredContent: result,
         };
+      } catch (error) {
+        return toolError(`Could not compare designs for "${question}": ${errorMessage(error)}`);
       }
-
-      const note = JSON.parse(noteJson) as Note;
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: `**${note.title}**\n\n${note.content}\n\n---\nCreated: ${new Date(note.createdAt).toLocaleString()}\nLast updated: ${new Date(note.updatedAt).toLocaleString()}`,
-          },
-          {
-            type: "resource",
-            resource: {
-              uri: `note://${note.id}`,
-              mimeType: "application/json",
-              text: JSON.stringify(note, null, 2),
-            },
-          },
-        ],
-      };
     }
   );
 
-  // Create note - scoped to authenticated user
-  server.registerTool(
-    "create_note",
-    {
-      description:
-        "Create a new note with a title and content. Use this when you want to save information, create a reminder, or store any text for later.",
-      inputSchema: z.object({
-        title: z
-          .string()
-          .min(1)
-          .max(200)
-          .describe("The title of the note (1-200 characters). Should be clear and descriptive."),
-        content: z
-          .string()
-          .min(1)
-          .max(10000)
-          .describe("The content of the note (1-10,000 characters). The main text to save."),
-      }),
-      annotations: {
-        destructiveHint: false,
-      },
-    },
-    async ({ title, content }) => {
-      const now = new Date().toISOString();
-      const id = generateNoteId();
-
-      const note: Note = {
-        id,
-        title,
-        content,
-        createdAt: now,
-        updatedAt: now,
-        userId,
-        orgId,
-      };
-
-      const key = getNoteKey(orgId, userId, id);
-      await env.NOTES.put(key, JSON.stringify(note));
-
-      server.sendResourceListChanged();
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Note created successfully!\n\nTitle: ${title}\nID: ${id}\n\nUse get_note with ID '${id}' to read it, or list_notes to see all notes.`,
-          },
-          {
-            type: "resource",
-            resource: {
-              uri: `note://${id}`,
-              mimeType: "application/json",
-              text: JSON.stringify(note, null, 2),
-            },
-          },
-        ],
-      };
-    }
-  );
-
-  // Delete note - scoped to authenticated user
-  server.registerTool(
-    "delete_note",
-    {
-      description:
-        "Permanently delete a note by its ID. Use this when you explicitly want to remove or delete a specific note. This action cannot be undone.",
-      inputSchema: z.object({
-        noteId: z
-          .string()
-          .min(1)
-          .describe("The unique ID of the note to delete. Get this from list_notes."),
-      }),
-      annotations: {
-        destructiveHint: true,
-      },
-    },
-    async ({ noteId }) => {
-      const key = getNoteKey(orgId, userId, noteId);
-      const noteJson = await env.NOTES.get(key);
-
-      if (!noteJson) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error: Note with ID '${noteId}' not found. Use list_notes to see available notes.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const note = JSON.parse(noteJson) as Note;
-      await env.NOTES.delete(key);
-
-      server.sendResourceListChanged();
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Note "${note.title}" (ID: ${noteId}) has been permanently deleted.`,
-          },
-        ],
-      };
-    }
-  );
-
-  // Admin-only tool: list company members
+  // Admin-only tool: list company members from D1 (auth database).
   server.registerTool(
     "list_company_members",
     {
@@ -305,7 +243,7 @@ function createAuthenticatedMcpServer(env: Env, tenant: Tenant): McpServer {
         };
       }
 
-      // Query members of this organization
+      // Query members of this organization from the auth database (D1).
       const result = await env.AUTH_DB.prepare(
         `SELECT m.userId, m.role, u.email, u.name
          FROM member m
@@ -343,70 +281,6 @@ function createAuthenticatedMcpServer(env: Env, tenant: Tenant): McpServer {
               uri: "org://members",
               mimeType: "application/json",
               text: JSON.stringify(result.results, null, 2),
-            },
-          },
-        ],
-      };
-    }
-  );
-
-  // ===== RESOURCES =====
-
-  server.registerResource(
-    "note",
-    new ResourceTemplate("note://{id}", { list: undefined }),
-    {
-      title: "Note",
-      description: "A note by ID",
-      mimeType: "text/plain",
-    },
-    async (uri, context) => {
-      const id = context.id as string;
-      const key = getNoteKey(orgId, userId, id);
-      const noteJson = await env.NOTES.get(key);
-
-      if (!noteJson) {
-        throw new Error(`Note '${id}' not found`);
-      }
-
-      const note = JSON.parse(noteJson) as Note;
-
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: "text/plain",
-            text: `${note.title}\n\n${note.content}\n\n---\nCreated: ${note.createdAt}\nLast updated: ${note.updatedAt}`,
-          },
-        ],
-      };
-    }
-  );
-
-  // ===== PROMPTS =====
-
-  server.registerPrompt(
-    "summarize_notes",
-    {
-      title: "Summarize my notes",
-      description: "Generate a summary of your notes, optionally filtered by tag",
-      argsSchema: z.object({
-        tag: z
-          .string()
-          .optional()
-          .describe("Optional tag to filter notes (not implemented in this step, placeholder for future)"),
-      }),
-    },
-    ({ tag }) => {
-      const tagInstruction = tag ? ` tagged with "${tag}"` : "";
-
-      return {
-        messages: [
-          {
-            role: "user",
-            content: {
-              type: "text",
-              text: `Please summarize my notes${tagInstruction}. First, use the list_notes tool to see all available notes. Then read the full content of each note using either the get_note tool or by reading the note://{id} resources directly. Finally, write a concise summary organized by theme. If there are actionable items, list them at the end.`,
             },
           },
         ],

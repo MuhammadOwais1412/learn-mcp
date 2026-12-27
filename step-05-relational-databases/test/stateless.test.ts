@@ -2,6 +2,8 @@ import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env, applyD1Migrations } from "cloudflare:test";
 import worker from "../src/index";
 import { getAuth } from "../src/auth";
+import { withDb } from "../src/db";
+import { copyDemoData } from "../src/seed";
 import migrationSql from "../migrations/0001_better_auth_schema.sql?raw";
 
 // The test run supplies its own values so it never depends on .dev.vars.
@@ -18,6 +20,7 @@ const testEnv: Env = {
   BETTER_AUTH_URL: TEST_URL,
   GITHUB_CLIENT_ID: "test-client-id",
   GITHUB_CLIENT_SECRET: "test-client-secret",
+  DATABASE_URL: __TEST_DATABASE_URL__,
 };
 
 const migrations = [
@@ -70,6 +73,7 @@ interface McpToolCallResponse {
   id: string | null;
   result?: {
     content: Array<{ type: string; text: string }>;
+    structuredContent?: Record<string, unknown>;
     isError?: boolean;
   };
   error?: { code: number; message: string };
@@ -253,6 +257,7 @@ function decodeJwtPayload(token: string): Record<string, unknown> {
 
 beforeAll(async () => {
   await applyD1Migrations(env.AUTH_DB, migrations);
+  await withDb(testEnv, (client) => copyDemoData(client, ALICE.orgId));
 });
 
 beforeEach(async () => {
@@ -265,7 +270,7 @@ describe("OAuth discovery", () => {
       jsonrpc: "2.0",
       id: "no-auth",
       method: "tools/call",
-      params: { name: "list_notes", arguments: {} },
+      params: { name: "describe_schema", arguments: {} },
     });
 
     expect(response.status).toBe(401);
@@ -435,11 +440,9 @@ describe("Sign-in and consent pages", () => {
     expect(claims.org_id).toBe(ALICE.orgId);
     expect(claims.azp).toBeTruthy();
 
-    const created = await callTool(tokens.access_token, "create_note", {
-      title: "OAuth token note",
-      content: "Written with a token from the real flow.",
-    });
-    expect(created.result?.isError).not.toBe(true);
+    const schema = await callTool(tokens.access_token, "describe_schema");
+    expect(schema.result?.isError).not.toBe(true);
+    expect(schema.result?.content[0].text).toContain("customers");
   });
 
   it("shows the sign-out button on /sign-in for a signed-in user", async () => {
@@ -483,49 +486,55 @@ describe("Sign-in and consent pages", () => {
 });
 
 describe("Access tokens and tenants", () => {
-  it("lets a signed-in user create, list, get and delete their own notes", async () => {
+  it("lets a signed-in user read their own company's sales data through the tools", async () => {
     const token = await tokenFor(ALICE);
 
-    const created = await callTool(token, "create_note", {
-      title: "Alice's note",
-      content: "Only Alice should see this.",
+    const schema = await callTool(token, "describe_schema");
+    expect(schema.result?.isError).not.toBe(true);
+    expect(schema.result?.content[0].text).toContain("order_items");
+
+    const answer = await callTool(token, "answer_business_question", {
+      question: "monthly_revenue",
     });
-    expect(created.result?.isError).not.toBe(true);
-    const idMatch = created.result?.content[0].text.match(/ID: ([a-z0-9-]+)/);
-    expect(idMatch).toBeTruthy();
-    const noteId = idMatch![1];
-
-    const got = await callTool(token, "get_note", { noteId });
-    expect(got.result?.isError).not.toBe(true);
-    expect(got.result?.content[0].text).toContain("Only Alice should see this.");
-
-    const listed = await callTool(token, "list_notes");
-    expect(listed.result?.content[0].text).toContain("Alice's note");
-
-    const deleted = await callTool(token, "delete_note", { noteId });
-    expect(deleted.result?.isError).not.toBe(true);
-
-    const missing = await callTool(token, "get_note", { noteId });
-    expect(missing.result?.isError).toBe(true);
+    expect(answer.result?.isError).not.toBe(true);
+    expect(answer.result?.content[0].text).toContain("2025-01");
+    const structured = answer.result?.structuredContent as {
+      rows?: Array<{ month: string; revenue: number }>;
+    };
+    expect(structured.rows?.length).toBe(12);
+    expect(structured.rows?.[0]).toEqual({ month: "2025-01", revenue: 215 });
   });
 
-  it("keeps one company's notes away from another company's user", async () => {
+  it("keeps one company's sales data away from another company's user", async () => {
     const aliceToken = await tokenFor(ALICE);
     const bobToken = await tokenFor(BOB);
 
-    const created = await callTool(aliceToken, "create_note", {
-      title: "Alice's private note",
-      content: "Tenant A data.",
+    const aliceAnswer = await callTool(aliceToken, "answer_business_question", {
+      question: "monthly_revenue",
     });
-    const noteId = created.result!.content[0].text.match(/ID: ([a-z0-9-]+)/)![1];
+    expect(aliceAnswer.result?.isError).not.toBe(true);
+    const aliceStructured = aliceAnswer.result?.structuredContent as {
+      rows?: Array<{ month: string }>;
+    };
+    expect(aliceStructured.rows?.length).toBe(12);
 
-    // Bob guesses Alice's note ID but cannot read it.
-    const bobGet = await callTool(bobToken, "get_note", { noteId });
-    expect(bobGet.result?.isError).toBe(true);
+    // Bob's company has no sales rows: the same question returns none of Alice's.
+    const bobAnswer = await callTool(bobToken, "answer_business_question", {
+      question: "monthly_revenue",
+    });
+    expect(bobAnswer.result?.isError).not.toBe(true);
+    const bobStructured = bobAnswer.result?.structuredContent as { rows?: unknown[] };
+    expect(bobStructured.rows).toEqual([]);
+    expect(bobAnswer.result?.content[0].text).toContain("No sales data");
 
-    // Nor does it appear in Bob's list.
-    const bobList = await callTool(bobToken, "list_notes");
-    expect(bobList.result?.content[0].text).not.toContain("Alice's private note");
+    // Neither does Bob's compare_designs call see Alice's flat-table anomalies.
+    const bobCompare = await callTool(bobToken, "compare_designs", { question: "sales_by_city" });
+    expect(bobCompare.result?.isError).not.toBe(true);
+    const bobCompareStructured = bobCompare.result?.structuredContent as {
+      anomalies: { customersWithMultipleCities: unknown[]; rowsWithMultipleProducts: unknown[] };
+    };
+    expect(bobCompareStructured.anomalies.customersWithMultipleCities).toEqual([]);
+    expect(bobCompareStructured.anomalies.rowsWithMultipleProducts).toEqual([]);
   });
 
   it("refuses a token whose org_id is a company the user does not belong to", async () => {
@@ -535,7 +544,7 @@ describe("Access tokens and tenants", () => {
       jsonrpc: "2.0",
       id: "wrong-org",
       method: "tools/call",
-      params: { name: "list_notes", arguments: {} },
+      params: { name: "describe_schema", arguments: {} },
     });
 
     expect(response.status).toBe(403);
@@ -578,7 +587,7 @@ describe("Access tokens and tenants", () => {
       jsonrpc: "2.0",
       id: "removed-member",
       method: "tools/call",
-      params: { name: "list_notes", arguments: {} },
+      params: { name: "describe_schema", arguments: {} },
     });
     expect(removed.status).toBe(403);
   });
@@ -594,7 +603,7 @@ describe("Access tokens and tenants", () => {
       jsonrpc: "2.0",
       id: "wrong-audience",
       method: "tools/call",
-      params: { name: "list_notes", arguments: {} },
+      params: { name: "describe_schema", arguments: {} },
     });
     expect(response.status).toBe(401);
   });
@@ -610,7 +619,7 @@ describe("Access tokens and tenants", () => {
       jsonrpc: "2.0",
       id: "expired",
       method: "tools/call",
-      params: { name: "list_notes", arguments: {} },
+      params: { name: "describe_schema", arguments: {} },
     });
     expect(response.status).toBe(401);
   });
@@ -622,7 +631,7 @@ describe("Access tokens and tenants", () => {
       jsonrpc: "2.0",
       id: "no-azp",
       method: "tools/call",
-      params: { name: "list_notes", arguments: {} },
+      params: { name: "describe_schema", arguments: {} },
     });
     expect(response.status).toBe(401);
   });
@@ -635,7 +644,7 @@ describe("Access tokens and tenants", () => {
       jsonrpc: "2.0",
       id: "tampered",
       method: "tools/call",
-      params: { name: "list_notes", arguments: {} },
+      params: { name: "describe_schema", arguments: {} },
     });
     expect(response.status).toBe(401);
   });
@@ -644,22 +653,57 @@ describe("Access tokens and tenants", () => {
     const aliceToken = await tokenFor(ALICE);
     const bobToken = await tokenFor(BOB);
 
-    const [aliceCreated, bobCreated] = await Promise.all([
-      callTool(aliceToken, "create_note", { title: "Concurrent Alice", content: "A" }),
-      callTool(bobToken, "create_note", { title: "Concurrent Bob", content: "B" }),
-    ]);
-    expect(aliceCreated.result?.isError).not.toBe(true);
-    expect(bobCreated.result?.isError).not.toBe(true);
+    // Give Bob's company one order in a distant month so the concurrent
+    // answers are clearly different, then remove the fixture afterwards.
+    await withDb(testEnv, async (client) => {
+      await client.query(
+        "INSERT INTO categories (org_id, category_id, name) VALUES ($1, 'CAT-B', 'Bob Category') ON CONFLICT DO NOTHING",
+        [BOB.orgId]
+      );
+      await client.query(
+        "INSERT INTO customers (org_id, customer_id, name, email, city) VALUES ($1, 'CUST-B', 'Bob Buyer', 'bob.buyer@example.com', 'Boston') ON CONFLICT DO NOTHING",
+        [BOB.orgId]
+      );
+      await client.query(
+        "INSERT INTO products (org_id, product_id, name, category_id, list_price) VALUES ($1, 'PROD-B', 'Bob Product', 'CAT-B', 10.00) ON CONFLICT DO NOTHING",
+        [BOB.orgId]
+      );
+      await client.query(
+        "INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ($1, 'ORD-B', 'CUST-B', '2030-01-15') ON CONFLICT DO NOTHING",
+        [BOB.orgId]
+      );
+      await client.query(
+        "INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price) VALUES ($1, 'ORD-B', 'PROD-B', 5, 10.00) ON CONFLICT DO NOTHING",
+        [BOB.orgId]
+      );
+    });
 
-    const [aliceList, bobList] = await Promise.all([
-      callTool(aliceToken, "list_notes"),
-      callTool(bobToken, "list_notes"),
-    ]);
-    const aliceText = aliceList.result?.content[0].text ?? "";
-    const bobText = bobList.result?.content[0].text ?? "";
-    expect(aliceText).toContain("Concurrent Alice");
-    expect(aliceText).not.toContain("Concurrent Bob");
-    expect(bobText).toContain("Concurrent Bob");
-    expect(bobText).not.toContain("Concurrent Alice");
+    try {
+      const [aliceAnswer, bobAnswer] = await Promise.all([
+        callTool(aliceToken, "answer_business_question", { question: "monthly_revenue" }),
+        callTool(bobToken, "answer_business_question", { question: "monthly_revenue" }),
+      ]);
+      expect(aliceAnswer.result?.isError).not.toBe(true);
+      expect(bobAnswer.result?.isError).not.toBe(true);
+
+      const aliceRows = (
+        aliceAnswer.result?.structuredContent as { rows: Array<{ month: string }> }
+      ).rows;
+      const bobRows = (
+        bobAnswer.result?.structuredContent as { rows: Array<{ month: string; revenue: number }> }
+      ).rows;
+
+      expect(aliceRows.some((row) => row.month === "2025-01")).toBe(true);
+      expect(aliceRows.some((row) => row.month === "2030-01")).toBe(false);
+      expect(bobRows).toEqual([{ month: "2030-01", revenue: 50 }]);
+    } finally {
+      await withDb(testEnv, async (client) => {
+        await client.query("DELETE FROM order_items WHERE org_id = $1", [BOB.orgId]);
+        await client.query("DELETE FROM orders WHERE org_id = $1", [BOB.orgId]);
+        await client.query("DELETE FROM products WHERE org_id = $1", [BOB.orgId]);
+        await client.query("DELETE FROM customers WHERE org_id = $1", [BOB.orgId]);
+        await client.query("DELETE FROM categories WHERE org_id = $1", [BOB.orgId]);
+      });
+    }
   });
 });

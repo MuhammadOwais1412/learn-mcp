@@ -16,3 +16,13 @@ BETTER_AUTH_SECRET=<generate-a-long-random-string-at-least-32-characters>
 # BETTER_AUTH_URL=http://localhost:8787 in your local .dev.vars.
 GITHUB_CLIENT_ID=<your-github-oauth-client-id>
 GITHUB_CLIENT_SECRET=<your-github-oauth-client-secret>
+
+# Neon Postgres: business data (sales), separate from D1 auth data.
+# DATABASE_URL points at the dev branch of your Neon project for local work
+# (also set as a Worker secret for production). Use a pooled or direct Neon
+# connection string; never commit the real value.
+DATABASE_URL=postgresql://<user>:<password>@<host>/<database>?sslmode=require
+
+# A separate Neon branch named test that the test run owns: tests wipe and
+# migrate this database, so it must never be the same as DATABASE_URL.
+TEST_DATABASE_URL=postgresql://<user>:<password>@<test-host>/<database>?sslmode=require

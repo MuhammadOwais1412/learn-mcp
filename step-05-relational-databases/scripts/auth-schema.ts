@@ -27,7 +27,7 @@ const placeholderEnv = {
     batch: async () => [],
     exec: async () => ({ count: 0 }),
   } as unknown as D1Database,
-  NOTES: {} as KVNamespace,
+  DATABASE_URL: "postgresql://placeholder",
 } satisfies Env;
 
 export const auth = createAuth(placeholderEnv);
